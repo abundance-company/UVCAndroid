@@ -1,8 +1,9 @@
 mavenPublishing {
 
     coordinates(publishedGroupId, artifact, libraryVersion)
-    publishToMavenCentral()
-    signAllPublications()
+    // Disabled for JitPack/local builds — no GPG key available
+    // publishToMavenCentral()
+    // signAllPublications()
 
     pom {
         name = artifact
