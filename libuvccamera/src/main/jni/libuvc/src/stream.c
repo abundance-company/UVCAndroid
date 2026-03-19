@@ -40,6 +40,17 @@
 #include "libuvc/libuvc_internal.h"
 #include "errno.h"
 
+/* ── Abundance debug: always-on logging for Xiaomi USB streaming diagnosis ── */
+#include <android/log.h>
+#define ABD_TAG "UVC_STREAM_DBG"
+#define ABD_LOG(...) __android_log_print(ANDROID_LOG_ERROR, ABD_TAG, __VA_ARGS__)
+static int abd_stream_cb_count = 0;
+static int abd_iso_good_pkt = 0;
+static int abd_iso_bad_pkt = 0;
+static int abd_iso_empty_pkt = 0;
+static int abd_payload_count = 0;
+static int abd_frame_complete = 0;
+
 #ifdef _MSC_VER
 
 #define DELTA_EPOCH_IN_MICROSECS  116444736000000000Ui64
@@ -808,6 +819,12 @@ uvc_error_t uvc_probe_still_ctrl(
  */
 void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
     uint8_t *tmp_buf;
+    abd_frame_complete++;
+    if (abd_frame_complete <= 5 || abd_frame_complete % 30 == 0) {
+        ABD_LOG("frame_complete[%d]: bytes=%zu seq=%u (cb_total=%d good_pkt=%d bad_pkt=%d empty_pkt=%d payload=%d)",
+                abd_frame_complete, strmh->got_bytes, strmh->seq,
+                abd_stream_cb_count, abd_iso_good_pkt, abd_iso_bad_pkt, abd_iso_empty_pkt, abd_payload_count);
+    }
 
     pthread_mutex_lock(&strmh->cb_mutex);
 
@@ -862,6 +879,11 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
     /* ignore empty payload transfers */
     if (UNLIKELY(!payload || !payload_len || !strmh->outbuf))
         return;
+
+    abd_payload_count++;
+    if (abd_payload_count <= 5 || abd_payload_count % 500 == 0) {
+        ABD_LOG("process_payload[%d]: len=%zu got_bytes=%zu", abd_payload_count, payload_len, strmh->got_bytes);
+    }
 
     /* Certain iSight cameras have strange behavior: They send header
      * information in a packet with no image data, and then the following
@@ -978,6 +1000,14 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
     uvc_stream_handle_t *strmh = transfer->user_data;
 
     int resubmit = 1;
+    abd_stream_cb_count++;
+
+    /* Log first 10 callbacks, then every 100th */
+    if (abd_stream_cb_count <= 10 || abd_stream_cb_count % 100 == 0) {
+        ABD_LOG("stream_cb[%d]: status=%d num_iso=%d actual_length=%d",
+                abd_stream_cb_count, transfer->status,
+                transfer->num_iso_packets, transfer->actual_length);
+    }
 
     switch (transfer->status) {
         case LIBUSB_TRANSFER_COMPLETED:
@@ -987,6 +1017,7 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
             } else {
                 /* This is an isochronous mode transfer, so each packet has a payload transfer */
                 int packet_id;
+                int local_good = 0, local_bad = 0, local_empty = 0;
 
                 for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
                     uint8_t *pktbuf;
@@ -995,20 +1026,42 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
                     pkt = transfer->iso_packet_desc + packet_id;
 
                     if (pkt->status != 0) {
+                        abd_iso_bad_pkt++;
+                        local_bad++;
                         UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
                         continue;
                     }
 
+                    if (pkt->actual_length == 0) {
+                        abd_iso_empty_pkt++;
+                        local_empty++;
+                        continue;
+                    }
+
+                    abd_iso_good_pkt++;
+                    local_good++;
                     pktbuf = libusb_get_iso_packet_buffer_simple(transfer, packet_id);
 
                     _uvc_process_payload(strmh, pktbuf, pkt->actual_length);
 
+                }
+
+                /* Log per-transfer ISO packet breakdown for first 10 transfers */
+                if (abd_stream_cb_count <= 10) {
+                    ABD_LOG("stream_cb[%d]: ISO pkts good=%d bad=%d empty=%d (total: good=%d bad=%d empty=%d)",
+                            abd_stream_cb_count, local_good, local_bad, local_empty,
+                            abd_iso_good_pkt, abd_iso_bad_pkt, abd_iso_empty_pkt);
                 }
             }
             break;
         case LIBUSB_TRANSFER_CANCELLED:
         case LIBUSB_TRANSFER_ERROR:
         case LIBUSB_TRANSFER_NO_DEVICE: {
+            ABD_LOG("stream_cb: TRANSFER FAILED status=%d (cancelled=%d error=%d nodev=%d)",
+                    transfer->status,
+                    transfer->status == LIBUSB_TRANSFER_CANCELLED,
+                    transfer->status == LIBUSB_TRANSFER_ERROR,
+                    transfer->status == LIBUSB_TRANSFER_NO_DEVICE);
             int i;
             UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
             pthread_mutex_lock(&strmh->cb_mutex);
@@ -1300,6 +1353,18 @@ uvc_error_t uvc_stream_start(
      * (UVC 1.5: 2.4.3. VideoStreaming Interface) */
     isochronous = interface->num_altsetting > 1;
 
+    ABD_LOG("stream_start: interface_id=%d num_altsetting=%d isochronous=%d",
+            interface_id, interface->num_altsetting, isochronous);
+    ABD_LOG("stream_start: ctrl format=%d frame=%d dwMaxVideoFrameSize=%u dwMaxPayloadTransferSize=%u",
+            ctrl->bFormatIndex, ctrl->bFrameIndex,
+            ctrl->dwMaxVideoFrameSize, ctrl->dwMaxPayloadTransferSize);
+    abd_stream_cb_count = 0;
+    abd_iso_good_pkt = 0;
+    abd_iso_bad_pkt = 0;
+    abd_iso_empty_pkt = 0;
+    abd_payload_count = 0;
+    abd_frame_complete = 0;
+
     if (isochronous) {
         /* For isochronous streaming, we choose an appropriate altsetting for the endpoint
          * and set up several transfers */
@@ -1362,18 +1427,26 @@ uvc_error_t uvc_stream_start(
 
         /* If we searched through all the altsettings and found nothing usable */
         if (alt_idx == interface->num_altsetting) {
+            ABD_LOG("stream_start: FAIL — no suitable altsetting found (searched %d)", interface->num_altsetting);
             ret = UVC_ERROR_INVALID_MODE;
             goto fail;
         }
+
+        ABD_LOG("stream_start: ISO selected alt_idx=%d endpoint_bytes=%zu packets_per_xfer=%zu total_xfer=%zu endpoint_addr=0x%02x",
+                alt_idx, endpoint_bytes_per_packet, packets_per_transfer, total_transfer_size,
+                format_desc->parent->bEndpointAddress);
 
         /* Select the altsetting */
         ret = libusb_set_interface_alt_setting(strmh->devh->usb_devh,
                                                altsetting->bInterfaceNumber,
                                                altsetting->bAlternateSetting);
         if (ret != UVC_SUCCESS) {
+            ABD_LOG("stream_start: FAIL — libusb_set_interface_alt_setting returned %d", ret);
             UVC_DEBUG("libusb_set_interface_alt_setting failed");
             goto fail;
         }
+        ABD_LOG("stream_start: alt_setting applied OK (iface=%d alt=%d)",
+                altsetting->bInterfaceNumber, altsetting->bAlternateSetting);
 
         /* Set up the transfers */
         for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
@@ -1415,14 +1488,18 @@ uvc_error_t uvc_stream_start(
         pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, (void *) strmh);
     }
 
+    ABD_LOG("stream_start: submitting %d transfers...", LIBUVC_NUM_TRANSFER_BUFS);
     for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS;
          transfer_id++) {
         ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
+        ABD_LOG("stream_start: submit transfer[%d] = %d (%s)",
+                transfer_id, ret, ret == 0 ? "OK" : "FAIL");
         if (ret != UVC_SUCCESS) {
             UVC_DEBUG("libusb_submit_transfer failed: %d", ret);
             break;
         }
     }
+    ABD_LOG("stream_start: all transfers submitted, streaming should begin");
 
     if (ret != UVC_SUCCESS && transfer_id >= 0) {
         for (; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {

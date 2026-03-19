@@ -422,11 +422,24 @@ int UVCPreview::stopPreview() {
 //**********************************************************************
 //
 //**********************************************************************
+static int abd_preview_cb_count = 0;
 void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args) {
     UVCPreview *preview = reinterpret_cast<UVCPreview *>(vptr_args);
     if UNLIKELY(!preview->isRunning() || !frame || !frame->frame_format || !frame->data ||
-                !frame->data_bytes)
+                !frame->data_bytes) {
+        LOGE("ABD preview_cb: REJECTED running=%d frame=%p fmt=%d data=%p bytes=%zu",
+             preview->isRunning(), frame,
+             frame ? frame->frame_format : -1,
+             frame ? frame->data : NULL,
+             frame ? frame->data_bytes : 0);
         return;
+    }
+    abd_preview_cb_count++;
+    if (abd_preview_cb_count <= 3 || abd_preview_cb_count % 30 == 0) {
+        LOGE("ABD preview_cb[%d]: w=%d h=%d fmt=%d bytes=%zu",
+             abd_preview_cb_count, frame->width, frame->height,
+             frame->frame_format, frame->data_bytes);
+    }
 //    if (UNLIKELY(
 //            ((frame->frame_format != UVC_FRAME_FORMAT_MJPEG)
 //             && (frame->data_bytes < preview->frameBytes))
@@ -559,21 +572,32 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
     uvc_frame_t *frame = NULL;
     uvc_frame_t *frame_yuv = NULL;
     uvc_frame_t *frame_mjpeg = NULL;
+    LOGE("ABD do_preview: calling uvc_start_streaming (w=%d h=%d fmt=%d fps=%d)",
+         requestWidth, requestHeight, requestFormatType, requestFps);
     int result = uvc_start_streaming(
             mDeviceHandle, ctrl, uvc_preview_frame_callback, (void *) this, 0);
+    LOGE("ABD do_preview: uvc_start_streaming returned %d (%s)",
+         result, result == 0 ? "OK" : "FAIL");
 
     if (LIKELY(!result)) {
         clearPreviewFrame();
+        LOGE("ABD do_preview: creating capture_thread, entering frame loop...");
         pthread_create(&capture_thread, NULL, capture_thread_func, (void *) this);
         pthread_setname_np(capture_thread, "capture_thread");
 
 #if LOCAL_DEBUG
         LOGI("Streaming...");
 #endif
+        int abd_loop_count = 0;
         if (frameFormatType == UVC_VS_FRAME_MJPEG) {
             // MJPEG mode
+            LOGE("ABD do_preview: entering MJPEG frame loop");
             for (; LIKELY(isRunning());) {
                 frame_mjpeg = waitPreviewFrame();
+                abd_loop_count++;
+                if (abd_loop_count <= 3 || abd_loop_count % 30 == 0) {
+                    LOGE("ABD preview_loop[%d]: got frame=%p", abd_loop_count, frame_mjpeg);
+                }
                 if (LIKELY(frame_mjpeg)) {
 //                    frame = get_frame(frame_mjpeg->width * frame_mjpeg->height * 2);
                     frame = get_frame(
@@ -852,12 +876,19 @@ void UVCPreview::do_capture_surface(JNIEnv *env) {
 /**
 * call IFrameCallback#onFrame if needs
  */
+static int abd_java_cb_count = 0;
 void UVCPreview::do_capture_callback(JNIEnv *env, uvc_frame_t *frame) {
 //    ENTER();
 
     if (LIKELY(frame)) {
         uvc_frame_t *callback_frame = frame;
         if (mFrameCallbackObj && iframecallback_fields.onFrame) {
+            abd_java_cb_count++;
+            if (abd_java_cb_count <= 3 || abd_java_cb_count % 30 == 0) {
+                LOGE("ABD java_cb[%d]: delivering frame to Java w=%d h=%d bytes=%zu callbackFunc=%p",
+                     abd_java_cb_count, frame->width, frame->height,
+                     frame->data_bytes, mFrameCallbackFunc);
+            }
             if (mFrameCallbackFunc) {
                 callback_frame = get_frame(callbackPixelBytes);
                 if (LIKELY(callback_frame)) {
