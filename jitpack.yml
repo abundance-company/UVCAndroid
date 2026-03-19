@@ -1,0 +1,8 @@
+jdk:
+  - openjdk17
+before_install:
+  - yes | sdkmanager "ndk;27.0.12077973" > /dev/null 2>&1 || true
+  - yes | sdkmanager "cmake;3.22.1" > /dev/null 2>&1 || true
+install:
+  - FILE="local.properties" && echo "ndk.dir=$ANDROID_HOME/ndk/27.0.12077973" >> $FILE
+  - ./gradlew :libuvccamera:publishToMavenLocal
